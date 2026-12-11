@@ -6,7 +6,7 @@ Data Payload Processing Engine
 git init
 git add .
 git status
-git commit -m "some message"
+git commit -m "some messages"
 
 Replace the URL with your actual GitHub repository URL :
 git remote add origin https://github.com/YogovAI/DPP.git
