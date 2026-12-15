@@ -21,8 +21,12 @@ a production build, run `npm run build`; preview it locally with `npm run previe
 
 ## Backend API and database
 
-The Data Definitions screen uses the FastAPI backend to save and list definitions.
-The API creates the `data_definitions` table in PostgreSQL on startup. The RDS
+The Data Definitions screen loads existing definition names from PostgreSQL for
+file replacement. **New definition** opens a vertical form for the name, type,
+conditional flat file format, and initial upload. Files are stored under
+`DPP/flat_files/` with a definition-specific prefix; replacing a file for an
+existing definition overwrites that definition's current file. File contents and metadata are also stored in the
+`data_definition_files` table. The API creates its tables in PostgreSQL on startup. The RDS
 connection settings are read from `dpp_platform/.env`; `DB_NAME` defaults to
 `postgres` because the supplied connection details did not specify a database name.
 
