@@ -13,14 +13,14 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 from fastapi import HTTPException, status
 
+from backend.src.core.config import AWS_REGION, S3_FLAT_FILES_BUCKET
 
-PREVIEW_MAX_BYTES = 256 * 1024  # 256 KB slice for fast preview on large S3 text files
+PREVIEW_MAX_BYTES = 256 * 1024
 
 
 def get_s3_client():
     """Return a boto3 S3 client using configured AWS region if set."""
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
-    kwargs = {"region_name": region} if region else {}
+    kwargs = {"region_name": AWS_REGION} if AWS_REGION else {}
     return boto3.client("s3", **kwargs)
 
 
@@ -169,7 +169,6 @@ def parse_flat_file_records(
             else:
                 records = [{"value": parsed}]
         except json.JSONDecodeError:
-            # Fallback to NDJSON / JSON lines
             for line in text.splitlines():
                 line = line.strip()
                 if not line:
@@ -221,6 +220,109 @@ def parse_flat_file_records(
     return [], [], f"Preview not yet supported for format '{data_format}'."
 
 
+def infer_column_types(columns: list[str], rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Infer basic data types for each column from preview rows."""
+    result: list[dict[str, str]] = []
+    for col in columns:
+        samples = [r.get(col) for r in rows if r.get(col) not in (None, "")]
+        if not samples:
+            result.append({"name": col, "type": "string"})
+            continue
+        inferred = "string"
+        if all(isinstance(v, bool) or str(v).strip().lower() in ("true", "false") for v in samples):
+            inferred = "boolean"
+        else:
+            all_int = True
+            all_float = True
+            for v in samples:
+                s = str(v).strip().replace(",", "")
+                try:
+                    int(s)
+                except ValueError:
+                    all_int = False
+                try:
+                    float(s)
+                except ValueError:
+                    all_float = False
+            if all_int:
+                inferred = "integer"
+            elif all_float:
+                inferred = "float"
+        result.append({"name": col, "type": inferred})
+    return result
+
+
+def preview_postgres_table(definition: Any, table_name: str | None = None, limit: int = 5) -> dict[str, Any]:
+    """Fetch column metadata (with data types) and sample rows from a PostgreSQL table."""
+    conn_info = definition.connection_details
+    table = (table_name or conn_info.get("table_name") or "").strip()
+    schema = conn_info.get("schema_name") or "public"
+    try:
+        import psycopg  # type: ignore
+        from psycopg import sql  # type: ignore
+
+        conn = psycopg.connect(
+            host=conn_info["host"],
+            port=int(conn_info.get("port") or 5432),
+            dbname=conn_info["database"],
+            user=conn_info["username"],
+            password=conn_info.get("password") or "",
+            sslmode=conn_info.get("sslmode") or "prefer",
+            connect_timeout=5,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = %s AND table_name = %s
+                    ORDER BY ordinal_position
+                    """,
+                    (schema, table),
+                )
+                column_types = [{"name": r[0], "type": r[1]} for r in cur.fetchall()]
+                query = sql.SQL("SELECT * FROM {}.{} LIMIT %s").format(
+                    sql.Identifier(schema),
+                    sql.Identifier(table),
+                )
+                cur.execute(query, (limit,))
+                cols = [desc.name for desc in (cur.description or [])]
+                if not column_types:
+                    column_types = [{"name": c, "type": "unknown"} for c in cols]
+                rows_data = [
+                    {col: (None if val is None else str(val)) for col, val in zip(cols, row)}
+                    for row in cur.fetchall()
+                ]
+        finally:
+            conn.close()
+        return {
+            "definition_id": definition.id,
+            "data_source_type": definition.data_source_type,
+            "data_format": "postgres",
+            "file_path": f"postgres://{conn_info['host']}:{conn_info.get('port') or 5432}/{conn_info['database']}/{schema}.{table}",
+            "size_bytes": None,
+            "recommended_engine": "python",
+            "columns": cols,
+            "column_types": column_types,
+            "rows": rows_data,
+            "note": None,
+        }
+    except Exception as exc:
+        return {
+            "definition_id": definition.id,
+            "data_source_type": definition.data_source_type,
+            "data_format": "postgres",
+            "file_path": f"postgres://{conn_info['host']}:{conn_info.get('port') or 5432}/{conn_info['database']}/{schema}.{table}",
+            "size_bytes": None,
+            "recommended_engine": "python",
+            "columns": [],
+            "column_types": [],
+            "rows": [],
+            "note": f"Could not preview table '{schema}.{table}': {exc}",
+        }
+
+
 def preview_definition(
     definition: Any,
     threshold_mb: int = 100,
@@ -238,6 +340,7 @@ def preview_definition(
             "size_bytes": None,
             "recommended_engine": "python",
             "columns": [],
+            "column_types": [],
             "rows": [],
             "note": f"Connector preview for '{definition.data_source_type}' is ready for connector metadata.",
         }
@@ -252,6 +355,7 @@ def preview_definition(
                 "size_bytes": None,
                 "recommended_engine": "python",
                 "columns": [],
+                "column_types": [],
                 "rows": [],
                 "note": "No file path configured for this definition. Edit it in Data Definitions to add a path or upload a file to S3.",
             }
@@ -271,6 +375,7 @@ def preview_definition(
             "size_bytes": size_bytes,
             "recommended_engine": engine,
             "columns": columns,
+            "column_types": infer_column_types(columns, rows),
             "rows": rows,
             "note": note,
         }
@@ -278,7 +383,6 @@ def preview_definition(
     size_bytes = estimate_source_size(definition.file_path)
     engine = recommend_engine(size_bytes, threshold_mb)
     fmt = (definition.data_format or "").lower()
-    # Read full bytes for Parquet (footer needed) or small files; otherwise read first 256KB
     max_bytes = None if fmt == "parquet" and (size_bytes or 0) <= 25 * 1024 * 1024 else PREVIEW_MAX_BYTES
     if fmt == "parquet" and (size_bytes or 0) > 25 * 1024 * 1024:
         return {
@@ -289,6 +393,7 @@ def preview_definition(
             "size_bytes": size_bytes,
             "recommended_engine": engine,
             "columns": [],
+            "column_types": [],
             "rows": [],
             "note": "Parquet file exceeds 25 MB preview limit; route to Glue or EMR Serverless.",
         }
@@ -303,6 +408,7 @@ def preview_definition(
         "size_bytes": size_bytes,
         "recommended_engine": engine,
         "columns": columns,
+        "column_types": infer_column_types(columns, rows),
         "rows": rows,
         "note": note,
     }
@@ -328,14 +434,8 @@ def execute_extraction(definition: Any, job: Any) -> dict[str, Any]:
         if note and not records:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=note)
 
-        # Stage as newline-delimited JSON so downstream Transformation Service has a uniform format
         staged_payload = "\n".join(json.dumps(row, default=str) for row in records).encode("utf-8")
-        default_bucket = (
-            os.getenv("S3_FLAT_FILES_BUCKET")
-            or os.getenv("AWS_S3_BUCKET")
-            or "dpp-flat-files"
-        ).strip() or "dpp-flat-files"
-        target_path = job.staging_path or f"s3://{default_bucket}/staging/{job.job_name}.jsonl"
+        target_path = job.staging_path or f"s3://{S3_FLAT_FILES_BUCKET}/staging/{job.job_name}.jsonl"
         output_path = write_target_bytes(target_path, staged_payload, content_type="application/x-ndjson")
         return {
             "status": "succeeded",
@@ -353,8 +453,7 @@ def execute_extraction(definition: Any, job: Any) -> dict[str, Any]:
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="Payload routed to AWS Glue, but GLUE_EXTRACTION_JOB_NAME is not configured in .env.",
             )
-        region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
-        glue_client = boto3.client("glue", **({"region_name": region} if region else {}))
+        glue_client = boto3.client("glue", **({"region_name": AWS_REGION} if AWS_REGION else {}))
         resp = glue_client.start_job_run(
             JobName=glue_job_name,
             Arguments={
@@ -381,8 +480,7 @@ def execute_extraction(definition: Any, job: Any) -> dict[str, Any]:
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="Payload routed to EMR Serverless, but EMR_SERVERLESS_APP_ID / EMR_SERVERLESS_ROLE_ARN / EMR_SERVERLESS_SCRIPT_URI are not configured in .env.",
             )
-        region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
-        emr_client = boto3.client("emr-serverless", **({"region_name": region} if region else {}))
+        emr_client = boto3.client("emr-serverless", **({"region_name": AWS_REGION} if AWS_REGION else {}))
         resp = emr_client.start_job_run(
             applicationId=app_id,
             executionRoleArn=role_arn,
@@ -410,106 +508,4 @@ def execute_extraction(definition: Any, job: Any) -> dict[str, Any]:
     raise HTTPException(
         status_code=status.HTTP_501_NOT_IMPLEMENTED,
         detail=f"Engine '{selected_engine}' dispatcher is not configured yet.",
-    )
-
-
-def recommend_loading_infra(size_bytes: int | None, threshold_mb: int = 100) -> str:
-    """Choose local Core Python vs cloud infra based on payload size."""
-    if size_bytes is None:
-        return "local_python"
-    threshold_bytes = max(threshold_mb, 1) * 1024 * 1024
-    if size_bytes <= threshold_bytes:
-        return "local_python"
-    if size_bytes <= 5 * 1024 * 1024 * 1024:
-        return "aws_glue"
-    return "emr_serverless"
-
-
-def apply_basic_rules(records: list[dict[str, Any]], rules: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Apply lightweight Core Python data quality & transformation rules."""
-    if not rules:
-        return records
-    current = [dict(row) for row in records]
-    for rule in rules:
-        rtype = (rule.get("rule_type") or "").lower()
-        col = (rule.get("column_name") or "").strip()
-        severity = (rule.get("severity") or "error").lower()
-        expr = (rule.get("expression") or "").strip()
-
-        if rtype == "trim_whitespace" and col:
-            for row in current:
-                if col in row and isinstance(row[col], str):
-                    row[col] = row[col].strip()
-        elif rtype == "not_null" and col and severity == "error":
-            current = [row for row in current if row.get(col) not in (None, "")]
-        elif rtype == "deduplicate":
-            seen: set[str] = set()
-            deduped: list[dict[str, Any]] = []
-            for row in current:
-                key = str(row.get(col)) if col else json.dumps(row, sort_keys=True, default=str)
-                if key not in seen:
-                    seen.add(key)
-                    deduped.append(row)
-            current = deduped
-        elif rtype == "default_value" and col:
-            for row in current:
-                if row.get(col) in (None, ""):
-                    row[col] = expr
-    return current
-
-
-def execute_loading(source_def: Any, target: Any, loading_job: Any) -> dict[str, Any]:
-    """Execute or dispatch a loading job using local Core Python or cloud infrastructure."""
-    size_bytes = (
-        estimate_source_size(source_def.file_path)
-        if source_def.data_source_type == "flat_files" and source_def.file_path
-        else None
-    )
-    selected_infra = (
-        recommend_loading_infra(size_bytes, loading_job.size_threshold_mb)
-        if loading_job.infra_mode == "auto"
-        else loading_job.infra_mode
-    )
-
-    if selected_infra == "local_python":
-        if source_def.data_source_type != "flat_files" or not source_def.file_path:
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail=f"Local Core Python loading for '{source_def.data_source_type}' requires connector details.",
-            )
-        raw_bytes = read_source_bytes(source_def.file_path)
-        _, records, note = parse_flat_file_records(raw_bytes, source_def.data_format)
-        if note and not records:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=note)
-
-        transformed = apply_basic_rules(records, target.rules)
-        target_loc = target.target_location
-        if target_loc.startswith("s3://") or "/" in target_loc:
-            fmt = (target.target_format or "jsonl").lower()
-            if fmt == "csv" and transformed:
-                buf = io.StringIO()
-                writer = csv.DictWriter(buf, fieldnames=list(transformed[0].keys()))
-                writer.writeheader()
-                writer.writerows(transformed)
-                payload = buf.getvalue().encode("utf-8")
-                ctype = "text/csv"
-            else:
-                payload = "\n".join(json.dumps(r, default=str) for r in transformed).encode("utf-8")
-                ctype = "application/x-ndjson"
-            written_path = write_target_bytes(target_loc, payload, content_type=ctype)
-        else:
-            written_path = target_loc
-
-        return {
-            "status": "succeeded",
-            "detected_size_bytes": size_bytes,
-            "selected_infra": selected_infra,
-            "records_loaded": len(transformed),
-            "target_location": written_path,
-            "error_message": None,
-        }
-
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail=f"Routed to cloud infrastructure '{selected_infra}'. Configure its cloud job/cluster credentials in .env to dispatch remotely.",
     )
